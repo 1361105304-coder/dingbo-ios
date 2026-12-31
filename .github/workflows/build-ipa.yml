@@ -17,9 +17,10 @@ concurrency:
 jobs:
   build:
     name: Build DingBo (unsigned)
-    # macos-26 镜像默认 Xcode 26.4.1，满足 2026-04-28 起「必须用 Xcode 26 + iOS 26 SDK」的要求
-    runs-on: macos-26
-    timeout-minutes: 30
+    # macos-26 的 arm64 免费机器排队严重（两次 15 分钟没分到机器被取消），先用 macos-15；
+    # 下面 "Select Xcode" 会自动挑已安装的 Xcode 26（没有就退回镜像默认版本，同样能编 iOS 17 目标）
+    runs-on: macos-15
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: ios
@@ -28,11 +29,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Select Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          X=$(ls -d /Applications/Xcode*26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Show toolchain
         run: |
           sw_vers
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install XcodeGen
         run: brew install xcodegen
