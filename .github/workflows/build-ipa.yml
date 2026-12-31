@@ -16,11 +16,16 @@ concurrency:
 
 jobs:
   build:
-    name: Build DingBo (unsigned)
-    # macos-26 的 arm64 免费机器排队严重（两次 15 分钟没分到机器被取消），先用 macos-15；
-    # 下面 "Select Xcode" 会自动挑已安装的 Xcode 26（没有就退回镜像默认版本，同样能编 iOS 17 目标）
-    runs-on: macos-15
+    name: Build DingBo (unsigned) [${{ matrix.os }}]
+    # 免费 macOS arm64 机器近期排队严重（15 分钟排不上会被取消），同时排 macos-15 和 macos-26 两台，
+    # 哪台先分到机器哪台先编；timeout 拉长到 45 分钟
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [macos-15, macos-26]
     defaults:
       run:
         working-directory: ios
@@ -69,7 +74,7 @@ jobs:
         if: failure()
         run: |
           if [ -f build.log ]; then
-            grep -nE "error:|fatal error:|BUILD FAILED|The following build commands failed" build.log | head -80 || true
+            grep -nE "error:|fatal error:|BUILD FAILED|The following build commands failed" build.log | head -120 || true
           else
             echo "build.log 不存在：失败发生在编译之前（检查上方步骤）"
           fi
@@ -93,7 +98,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DingBo-unsigned-ipa
+          name: DingBo-unsigned-ipa-${{ matrix.os }}
           path: ios/DingBo-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
