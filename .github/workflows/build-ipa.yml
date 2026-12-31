@@ -12,20 +12,14 @@ on:
 
 concurrency:
   group: build-ipa-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build DingBo (unsigned) [${{ matrix.os }}]
-    # 免费 macOS arm64 机器近期排队严重（15 分钟排不上会被取消），同时排 macos-15 和 macos-26 两台，
-    # 哪台先分到机器哪台先编；timeout 拉长到 45 分钟
-    runs-on: ${{ matrix.os }}
+    name: Build DingBo (unsigned)
+    # 固定 macos-15（镜像内有 Xcode 26，已验证 2027-01-01 首次构建即通过）；不再并行排两台，避免浪费队列和留下悬挂任务
+    runs-on: macos-15
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        os: [macos-15, macos-26]
     defaults:
       run:
         working-directory: ios
@@ -98,7 +92,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DingBo-unsigned-ipa-${{ matrix.os }}
+          name: DingBo-unsigned-ipa
           path: ios/DingBo-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
