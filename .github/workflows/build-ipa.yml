@@ -1,0 +1,92 @@
+name: Build unsigned IPA
+
+# 推送到 main、或在网页上手动点 Run workflow 时触发
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ios/DingBo/**"
+      - "ios/project.yml"
+      - ".github/workflows/build-ipa.yml"
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build DingBo (unsigned)
+    # macos-26 镜像默认 Xcode 26.4.1，满足 2026-04-28 起「必须用 Xcode 26 + iOS 26 SDK」的要求
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ios
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate --spec project.yml
+          xcodebuild -list -project DingBo.xcodeproj
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project DingBo.xcodeproj \
+            -scheme DingBo \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            | tee build.log
+
+      # 编译失败时把真正的 error 行挑出来，省得在几千行日志里翻
+      - name: Show compile errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -nE "error:|fatal error:|BUILD FAILED|The following build commands failed" build.log | head -80 || true
+          else
+            echo "build.log 不存在：失败发生在编译之前（检查上方步骤）"
+          fi
+
+      - name: Package unsigned IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/DingBo.app"
+          if [ ! -d "$APP" ]; then
+            echo "找不到 $APP，实际产物："
+            ls -R build/Build/Products 2>/dev/null | head -40 || true
+            exit 1
+          fi
+          ls -la "$APP"
+          rm -rf out
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/DingBo.app
+          (cd out && zip -qry ../DingBo-unsigned.ipa Payload)
+          ls -lh DingBo-unsigned.ipa
+          unzip -l DingBo-unsigned.ipa | head -20
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DingBo-unsigned-ipa
+          path: ios/DingBo-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

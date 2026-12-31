@@ -1,0 +1,13 @@
+# XcodeGen / 云端构建产物（每台机器现场生成，不入库）
+ios/DingBo.xcodeproj/
+ios/build/
+ios/out/
+ios/*.log
+ios/*.ipa
+
+# 本地会话数据与临时截图
+.workbuddy/
+shot-*.png
+
+# 本地工具（便携 gh 等）与授权文件
+.tools/
