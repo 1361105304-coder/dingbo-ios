@@ -1,372 +1,228 @@
+import Foundation
 import SwiftUI
+import UIKit
 import Combine
 
 @MainActor
 final class AppStore: ObservableObject {
 
-    // MARK: - 状态
-    @Published var rooms: [LiveRoom] = []
-    @Published var loggedIn: [LivePlatform: Bool] = [
-        .douyin: true,
-        .kuaishou: true,
-        .xiaohongshu: false,
-        .tmall: false,
-        .wechatChannel: false
-    ]
-    @Published var settings = AppSettings()
+    // MARK: - 界面状态
+
     @Published var selectedTab: AppTab = .home
+    @Published var settings: DetectionSettings {
+        didSet {
+            guard settings != oldValue else { return }
+            saveSettings()
+            pushConfig()
+            applyKeepScreenOn()
+        }
+    }
 
-    // 下播闹钟
-    @Published var alarmRoom: LiveRoom?
+    /// 是否正在屏幕识别（收到扩展的 start/scan 事件后为 true）
+    @Published private(set) var monitoring = false
+    @Published private(set) var statusLabel = "未开始"
+    @Published private(set) var scanCount = 0
+    @Published private(set) var lastSnippet = ""
+    @Published private(set) var lastScanAt: Date?
+    @Published private(set) var logs: [LogEntry] = []
+
+    /// 全屏下播闹钟
     @Published var alarmVisible = false
+    /// 顶部轻提示
+    @Published var banner: String?
 
-    // 页面检测：日志（真机调参用）与“需要登录”提示
-    @Published var detectorLogs: [UUID: [DetectorLogEntry]] = [:]
-    @Published var loginWall: Set<UUID> = []
+    private var observation: DarwinObservation?
+    private var bannerTask: Task<Void, Never>?
 
-    private var confirmTasks: [UUID: Task<Void, Never>] = [:]
-    /// 手动“模拟”过的房间：暂停被真实页面信号覆盖，直到点刷新手动恢复检测
-    private var manualOverride: Set<UUID> = []
-    /// 已下播后重新自动开盯的冷却时间，避免页面抖动反复切换
-    private let restartCooldown: TimeInterval = 15
-    private var bag = Set<AnyCancellable>()
-    private static let storeKey = "dingbo.state.v1"
+    // MARK: - 生命周期
 
     init() {
-        load()
-        bindPersistence()
-    }
-
-    // MARK: - 登录态
-    func isLoggedIn(_ p: LivePlatform) -> Bool { loggedIn[p] ?? false }
-
-    func setLoggedIn(_ p: LivePlatform, _ value: Bool) {
-        loggedIn[p] = value
-    }
-
-    func needsLogin(_ p: LivePlatform) -> Bool {
-        p.requiresLogin && !isLoggedIn(p)
-    }
-
-    /// 待登录的平台数（不含视频号）
-    var pendingLoginCount: Int {
-        LivePlatform.allCases.filter { $0.requiresLogin && $0.isSupported && !isLoggedIn($0) }.count
-    }
-
-    // MARK: - 直播间增删改
-    func room(_ id: UUID) -> LiveRoom? {
-        rooms.first { $0.id == id }
-    }
-
-    private func replace(_ room: LiveRoom) {
-        guard let i = rooms.firstIndex(where: { $0.id == room.id }) else { return }
-        rooms[i] = room
-    }
-
-    @discardableResult
-    func addRoom(platform: LivePlatform, urlString: String, roomNumber: String) -> LiveRoom {
-        let room = LiveRoom(
-            platform: platform,
-            urlString: urlString,
-            hostName: platform.placeholderHost,
-            title: platform.placeholderTitle,
-            roomNumber: roomNumber
-        )
-        rooms.insert(room, at: 0)
-        return room
-    }
-
-    func deleteRoom(_ id: UUID) {
-        confirmTasks[id]?.cancel()
-        confirmTasks[id] = nil
-        detectorLogs[id] = nil
-        loginWall.remove(id)
-        manualOverride.remove(id)
-        rooms.removeAll { $0.id == id }
-    }
-
-    func resetRoom(_ id: UUID) {
-        confirmTasks[id]?.cancel()
-        confirmTasks[id] = nil
-        detectorLogs[id] = []
-        loginWall.remove(id)
-        manualOverride.remove(id)
-        guard var r = room(id) else { return }
-        r.status = .waiting
-        r.liveStartedAt = nil
-        r.liveEndedAt = nil
-        r.addedAt = Date()
-        replace(r)
-    }
-
-    func clearEnded() {
-        rooms.removeAll { $0.status == .ended }
-    }
-
-    // MARK: - 状态机（由页面检测信号驱动）
-
-    /// 页面检测回传的真实状态。规则：
-    /// - 只有先看到「直播中」才会进入盯播；开播前页面的“已结束/未开播”不会触发任何提醒
-    /// - 直播中出现「已结束 / 未开播」→ 进入确认中；确认期内又变回「直播中」→ 取消，重新盯播
-    /// - 确认期满 → 标记已下播并触发闹钟
-    /// - 已下播后再次看到「直播中」（过了冷却时间）→ 自动开始盯下一场
-    func applySignal(_ signal: LiveSignal, to id: UUID) {
-        guard var r = room(id) else { return }
-
-        appendLog(signal, to: id)
-
-        if signal.login { loginWall.insert(id) } else { loginWall.remove(id) }
-
-        // 闹钟正在响：页面抖动不再改状态，等用户确认
-        if alarmVisible, alarmRoom?.id == id { return }
-
-        // 手动模拟期间：只记日志，不让真实页面信号覆盖模拟的状态
-        if manualOverride.contains(id) { return }
-
-        switch r.status {
-        case .waiting:
-            if signal.state == .live {
-                r.status = .live
-                r.liveStartedAt = Date()
-                r.liveEndedAt = nil
-                replace(r)
-                appendNote("识别到开播 · 开始盯播", state: .live, to: id)
-            }
-
-        case .live:
-            if signal.isEndVote {
-                beginEnding(id)
-            }
-
-        case .confirming:
-            if signal.state == .live {
-                confirmTasks[id]?.cancel()
-                confirmTasks[id] = nil
-                if var cur = room(id) {
-                    cur.status = .live
-                    cur.liveEndedAt = nil
-                    replace(cur)
-                }
-                appendNote("画面恢复直播 · 已取消下播提醒", state: .live, to: id)
-            }
-
-        case .ended:
-            if signal.state == .live, Date().timeIntervalSince(r.liveEndedAt ?? .distantPast) > restartCooldown {
-                r.status = .live
-                r.liveStartedAt = Date()
-                r.liveEndedAt = nil
-                replace(r)
-                appendNote("识别到新一场开播 · 自动续盯", state: .live, to: id)
-            }
-        }
-    }
-
-    /// 页面标题变化：尽量把占位主播名换成真实主播名
-    func applyPageTitle(_ title: String, to id: UUID) {
-        guard let name = LiveMetaParser.hostName(fromTitle: title), var r = room(id) else { return }
-        guard r.hostName != name else { return }
-        r.hostName = name
-        replace(r)
-    }
-
-    /// 页面加载失败 / 脚本未就绪等提示
-    func notePageIssue(_ text: String, to id: UUID) {
-        appendNote(text, state: .unknown, to: id, error: true)
-    }
-
-    private func beginEnding(_ id: UUID) {
-        guard var r = room(id), r.status == .live else { return }
-        r.status = .confirming
-        replace(r)
-
-        let delay = settings.confirmDelay
-        confirmTasks[id]?.cancel()
-        confirmTasks[id] = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            guard var current = self.room(id), current.status == .confirming else { return }
-            current.liveEndedAt = Date()
-            self.replace(current)
-            self.fireAlarm(current)
-        }
-    }
-
-    // MARK: - 演示控制（没有真实页面时手动模拟状态迁移）
-
-    func simulateLive(_ id: UUID) {
-        guard var r = room(id), r.status == .waiting || r.status == .ended else { return }
-        manualOverride.insert(id)
-        r.status = .live
-        r.liveStartedAt = Date()
-        r.liveEndedAt = nil
-        replace(r)
-        appendNote("手动模拟：主播开播", state: .live, to: id)
-    }
-
-    func simulateEnd(_ id: UUID) {
-        manualOverride.insert(id)
-        beginEnding(id)
-    }
-
-    /// 点刷新后恢复由真实页面信号驱动（退出模拟）
-    func resumeDetection(_ id: UUID) {
-        if manualOverride.remove(id) != nil {
-            appendNote("已恢复页面检测", state: .unknown, to: id)
-        }
-    }
-
-    // MARK: - 下播闹钟
-    func fireAlarm(_ room: LiveRoom) {
-        alarmRoom = room
-        if settings.fullScreenAlarm {
-            alarmVisible = true
+        if let data = UserDefaults.standard.data(forKey: AppConfig.settingsKey),
+           let saved = try? JSONDecoder().decode(DetectionSettings.self, from: data) {
+            settings = saved
         } else {
-            // 未开全屏闹钟：只更新为已下播状态（正式版此处可发本地通知）
-            var r = room
-            r.status = .ended
-            r.liveEndedAt = r.liveEndedAt ?? Date()
-            replace(r)
-            alarmRoom = nil
+            settings = DetectionSettings()
+        }
+        startBus()
+        NotificationService.shared.requestAuthorization()
+    }
+
+    // MARK: - 与广播扩展通信
+
+    private func startBus() {
+        observation = DarwinBus.observe(prefix: DarwinBus.eventPrefix) { [weak self] payload in
+            guard let evt = DarwinBus.decode(BusEvent.self, payload) else { return }
+            Task { @MainActor [weak self] in
+                self?.handle(evt)
+            }
+        }
+    }
+
+    /// 把当前的确认次数 / 确认时间下发给扩展
+    func pushConfig() {
+        Bus.control(t: "cfg", n: settings.confirmCount, f: settings.confirmSeconds)
+    }
+
+    /// 向扩展发停止指令（扩展收到后会结束屏幕广播）
+    func stopMonitoring() {
+        Bus.control(t: "stop")
+        addLog(.info, "已发送停止指令", "屏幕识别会在 1 秒内结束")
+    }
+
+    // MARK: - 事件处理
+
+    private func handle(_ evt: BusEvent) {
+        switch evt.t {
+        case "start", "resumed":
+            monitoring = true
+            if let s = evt.s { statusLabel = s }
+            AlarmPlayer.shared.startKeepAlive()
+            applyKeepScreenOn()
+            pushConfig()
+            addLog(.info, "屏幕识别已启动", "切回直播 App，保持画面可见")
+
+        case "scan":
+            if !monitoring { monitoring = true }
+            if let n = evt.n { scanCount = n }
+            lastScanAt = Date()
+            if let s = evt.s { statusLabel = s }
+            if let x = evt.x { lastSnippet = x }
+
+        case "live":
+            if let s = evt.s { statusLabel = s }
+            if let x = evt.x, !x.isEmpty { lastSnippet = x }
+            addLog(.live, "检测到直播中", evt.x)
+            if settings.notifyLive && !alarmVisible {
+                showBanner("检测到主播开播，开始盯下播信号")
+                NotificationService.shared.post(
+                    id: "dingbo.live",
+                    title: "主播开播了",
+                    body: "盯播已检测到直播画面，开始监测下播提示",
+                    sound: true,
+                    timeSensitive: true
+                )
+            }
+
+        case "cand":
+            if let s = evt.s { statusLabel = s }
+            if let x = evt.x, !x.isEmpty { lastSnippet = x }
+            let count = evt.n ?? 0
+            addLog(.candidate, "发现下播信号 · 复核中（\(count)/\(settings.confirmCount)）", evt.x)
+
+        case "end":
+            if let s = evt.s { statusLabel = s }
+            if let x = evt.x, !x.isEmpty { lastSnippet = x }
+            addLog(.ended, "确认下播", evt.x)
+            triggerAlarm()
+
+        case "paused":
+            statusLabel = evt.s ?? "已暂停"
+
+        case "stopped":
+            monitoring = false
+            statusLabel = evt.s ?? "已停止"
+            AlarmPlayer.shared.stopKeepAlive()
+            UIApplication.shared.isIdleTimerDisabled = false
+            addLog(.warning, "屏幕识别已停止", "从控制中心或 App 内重新开始")
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - 提醒
+
+    func triggerAlarm() {
+        guard !alarmVisible else { return }
+        alarmVisible = true
+        AlarmPlayer.shared.startAlarm(ring: settings.ringEnabled, vibrate: settings.vibrateEnabled)
+        NotificationService.shared.post(
+            id: "dingbo.end",
+            title: "主播下播了",
+            body: lastSnippet.isEmpty ? "检测到下播提示，点按停止提醒" : lastSnippet,
+            sound: true,
+            timeSensitive: true
+        )
+        if !settings.fullScreenAlarm {
+            showBanner("主播下播了，点按停止提醒")
         }
     }
 
     func stopAlarm() {
         alarmVisible = false
-        if var r = alarmRoom {
-            r.status = .ended
-            r.liveEndedAt = r.liveEndedAt ?? Date()
-            replace(r)
+        AlarmPlayer.shared.stopAlarm()
+        NotificationService.shared.cancel(id: "dingbo.end")
+        if monitoring {
+            AlarmPlayer.shared.startKeepAlive()
+            applyKeepScreenOn()
         }
-        alarmRoom = nil
     }
 
-    /// 5 分钟后再提醒（原型简化：先停止本轮；正式版可用 UNNotificationRequest 定时）
-    func snoozeAlarm() {
-        stopAlarm()
-    }
-
-    // MARK: - 检测日志
-    private func appendLog(_ signal: LiveSignal, to id: UUID) {
-        var parts: [String] = [signal.state.label]
-        if signal.playing { parts.append("主视频播放中") }
-        if signal.login { parts.append("要求登录") }
-        if !signal.rule.isEmpty { parts.append(signal.rule) }
-        let text = parts.joined(separator: " · ")
-        var list = detectorLogs[id] ?? []
-        if let last = list.last, last.text == text {
-            // 状态没变化的心跳只刷新时间，不刷屏
-            list[list.count - 1] = DetectorLogEntry(time: signal.timestamp, state: signal.state, text: text)
-        } else {
-            list.append(DetectorLogEntry(time: signal.timestamp, state: signal.state, text: text))
-            if list.count > 12 { list.removeFirst(list.count - 12) }
+    /// 模拟一次下播提醒（不需要真的在直播）
+    func simulateEndAlarm() {
+        let hadLive = monitoring
+        if !hadLive {
+            addLog(.candidate, "模拟下播提醒", nil)
         }
-        detectorLogs[id] = list
+        triggerAlarm()
     }
 
-    private func appendNote(_ text: String, state: LiveSignalState, to id: UUID, error: Bool = false) {
-        var list = detectorLogs[id] ?? []
-        list.append(DetectorLogEntry(time: Date(), state: state, text: (error ? "⚠️ " : "") + text))
-        if list.count > 12 { list.removeFirst(list.count - 12) }
-        detectorLogs[id] = list
+    func testRingtone() {
+        AlarmPlayer.shared.testAlarm(ring: settings.ringEnabled, vibrate: settings.vibrateEnabled)
     }
 
-    func logs(for id: UUID) -> [DetectorLogEntry] {
-        detectorLogs[id] ?? []
+    // MARK: - 启动前准备
+
+    /// 用户点「开始屏幕识别」时调用：清空上一轮记录
+    func prepareForStart() {
+        guard !monitoring else { return }
+        scanCount = 0
+        lastSnippet = ""
+        lastScanAt = nil
+        statusLabel = "等待共享"
+        addLog(.info, "准备开始屏幕识别", "在系统弹窗里选择「盯播屏幕识别」")
     }
 
-    // MARK: - 本地持久化（UserDefaults 存一份 JSON）
+    // MARK: - 工具
 
-    private struct PersistedState: Codable {
-        var rooms: [LiveRoom]
-        var settings: AppSettings
-        var loggedIn: [LivePlatform: Bool]
+    private func applyKeepScreenOn() {
+        UIApplication.shared.isIdleTimerDisabled = monitoring && settings.keepScreenOn
     }
 
-    private func load() {
-        guard let data = UserDefaults.standard.data(forKey: Self.storeKey),
-              let saved = try? JSONDecoder().decode(PersistedState.self, from: data) else {
-            // 首次启动：放两个示例直播间
-            seedDemoRooms()
-            return
+    func showBanner(_ text: String) {
+        banner = text
+        bannerTask?.cancel()
+        bannerTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            if self?.banner == text {
+                self?.banner = nil
+            }
         }
-        rooms = saved.rooms.map(Self.normalizedOnLaunch)
-        settings = saved.settings
-        for (platform, value) in saved.loggedIn { loggedIn[platform] = value }
     }
 
-    /// 重开 App 时：上次停在“直播中 / 确认中”的房间回到“等待开播”，避免拿旧计时当成正在直播
-    private static func normalizedOnLaunch(_ room: LiveRoom) -> LiveRoom {
-        var r = room
-        if r.status == .live || r.status == .confirming {
-            r.status = .waiting
-            r.liveStartedAt = nil
-            r.liveEndedAt = nil
+    private func addLog(_ kind: LogEntry.Kind, _ title: String, _ detail: String?) {
+        let entry = LogEntry(date: Date(), kind: kind, title: title, detail: detail)
+        logs.insert(entry, at: 0)
+        if logs.count > 40 {
+            logs.removeLast(logs.count - 40)
         }
-        return r
     }
 
-    private func bindPersistence() {
-        $rooms.dropFirst().sink { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in self.save() }
+    func clearLogs() {
+        logs.removeAll()
+    }
+
+    // MARK: - 持久化
+
+    private func saveSettings() {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: AppConfig.settingsKey)
         }
-        .store(in: &bag)
-        $settings.dropFirst().sink { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in self.save() }
-        }
-        .store(in: &bag)
-        $loggedIn.dropFirst().sink { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in self.save() }
-        }
-        .store(in: &bag)
     }
 
-    func save() {
-        let state = PersistedState(rooms: rooms, settings: settings, loggedIn: loggedIn)
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        UserDefaults.standard.set(data, forKey: Self.storeKey)
-    }
-
-    /// 清空本地数据并回到示例状态（设置页的“恢复示例数据”）
-    func resetAllData() {
-        UserDefaults.standard.removeObject(forKey: Self.storeKey)
-        confirmTasks.values.forEach { $0.cancel() }
-        confirmTasks.removeAll()
-        detectorLogs = [:]
-        loginWall = []
-        manualOverride = []
-        alarmVisible = false
-        alarmRoom = nil
-        loggedIn = [.douyin: true, .kuaishou: true, .xiaohongshu: false, .tmall: false, .wechatChannel: false]
-        settings = AppSettings()
-        seedDemoRooms()
-        save()
-    }
-
-    // MARK: - 演示数据
-    private func seedDemoRooms() {
-        let now = Date()
-        let live = LiveRoom(
-            platform: .douyin,
-            urlString: "https://live.douyin.com/76123456789",
-            hostName: LivePlatform.douyin.placeholderHost,
-            title: LivePlatform.douyin.placeholderTitle,
-            roomNumber: "7612 3456 789",
-            status: .live,
-            addedAt: now.addingTimeInterval(-38 * 60),
-            liveStartedAt: now.addingTimeInterval(-38 * 60 + 12)
-        )
-        let waiting = LiveRoom(
-            platform: .kuaishou,
-            urlString: "https://live.kuaishou.com/u/kz23088871",
-            hostName: LivePlatform.kuaishou.placeholderHost,
-            title: LivePlatform.kuaishou.placeholderTitle,
-            roomNumber: "kz_2308 8871",
-            status: .waiting,
-            addedAt: now.addingTimeInterval(-6 * 60)
-        )
-        rooms = [live, waiting]
+    func resetSettings() {
+        settings = DetectionSettings()
+        showBanner("已恢复默认设置")
     }
 }

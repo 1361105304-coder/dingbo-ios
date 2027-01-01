@@ -2,273 +2,242 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var showSystemPicker = false
+    @State private var now = Date()
 
-    @State private var path: [LiveRoom] = []
-    @State private var showAdd = false
-    @State private var loginContext: LoginContext?
-    @State private var actionRoom: LiveRoom?
-    @State private var pendingStartRoom: LiveRoom?
-    @State private var pendingAfterLoginRoom: LiveRoom?
+    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        NavigationStack(path: $path) {
-            ZStack {
-                Color.appBG.ignoresSafeArea()
-
-                VStack(spacing: 0) {
-                    LargeHeader(eyebrow: "下播提醒", title: "盯播", showLiveDot: true) {
-                        Button {
-                            store.selectedTab = .accounts
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: store.pendingLoginCount == 0 ? "checkmark" : "exclamationmark")
-                                    .font(.system(size: 10, weight: .heavy))
-                                Text(store.pendingLoginCount == 0 ? "登录态正常" : "\(store.pendingLoginCount) 个平台待登录")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(store.pendingLoginCount == 0 ? Color.okGreen : Color.ink2)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(Capsule().fill(.white))
-                            .overlay(Capsule().stroke(Color.hairline, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if store.rooms.isEmpty {
-                        emptyState
-                    } else {
-                        ScrollView {
-                            LazyVStack(spacing: 11) {
-                                ForEach(store.rooms) { room in
-                                    RoomCardView(
-                                        room: room,
-                                        onTap: { path.append(room) },
-                                        onMore: { actionRoom = room }
-                                    )
-                                }
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 12)
-                        }
-                    }
-
-                    PrimaryButton(title: "粘贴链接添加直播间", systemImage: "plus") {
-                        showAdd = true
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
-                    .padding(.bottom, 10)
-                }
+        ScrollView {
+            VStack(spacing: 14) {
+                LargeHeader(eyebrow: "屏幕识别 · 本机文字识别", title: "盯播")
+                statusCard
+                actionCard
+                stepsCard
+                logsCard
             }
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: LiveRoom.self) { room in
-                RoomView(roomID: room.id)
-            }
+            .padding(.bottom, 28)
         }
-        .sheet(isPresented: $showAdd, onDismiss: handleSheetDismissed) {
-            AddRoomSheet { room in
-                pendingStartRoom = room
-                showAdd = false
-            }
-            .environmentObject(store)
-        }
-        .confirmationDialog(
-            actionRoom?.hostName ?? "",
-            isPresented: Binding(
-                get: { actionRoom != nil },
-                set: { if !$0 { actionRoom = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let room = actionRoom {
-                Button("打开直播间") {
-                    let target = room
-                    actionRoom = nil
-                    path.append(target)
-                }
-                Button("重新盯播") {
-                    store.resetRoom(room.id)
-                    actionRoom = nil
-                }
-                Button("删除直播间", role: .destructive) {
-                    store.deleteRoom(room.id)
-                    actionRoom = nil
-                }
-            }
-            Button("取消", role: .cancel) { actionRoom = nil }
-        }
-        .fullScreenCover(item: $loginContext, onDismiss: handleLoginDismissed) { ctx in
-            LoginView(platform: ctx.platform, hint: ctx.hint) { success in
-                pendingAfterLoginRoom = success ? ctx.afterRoom : nil
-                loginContext = nil
-            }
-            .environmentObject(store)
+        .background(Color.appBG)
+        .onReceive(timer) { _ in
+            now = Date()
         }
     }
 
-    // MARK: - 空态
-    private var emptyState: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color.liveRed.opacity(0.16), Color.liveRed.opacity(0)],
-                            center: .center,
-                            startRadius: 10,
-                            endRadius: 78
-                        )
-                    )
-                    .frame(width: 150, height: 150)
-                Circle()
-                    .stroke(Color.liveRed.opacity(0.16), lineWidth: 1)
-                    .frame(width: 96, height: 96)
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color.ink)
-                    .frame(width: 64, height: 64)
-                    .shadow(color: .black.opacity(0.35), radius: 14, y: 10)
-                Image(systemName: "bell.fill")
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(.white)
+    // MARK: - 状态卡
+
+    private var statusColor: Color {
+        guard store.monitoring else { return .ink2 }
+        switch store.statusLabel {
+        case "直播中": return .liveRed
+        case "复核中": return .blueAccent
+        case "已下播": return .ink2
+        default: return .amber
+        }
+    }
+
+    private var isPulsing: Bool {
+        store.monitoring && (store.statusLabel == "直播中" || store.statusLabel == "复核中")
+    }
+
+    private var statusCard: some View {
+        Card {
+            HStack {
+                Pill(text: store.monitoring ? store.statusLabel : "未开始", color: statusColor, pulsing: isPulsing)
+                Spacer()
+                Text("已检测 \(store.scanCount) 次")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.ink3)
             }
-            .padding(.bottom, 20)
 
-            Text("还没有在盯的直播间")
-                .font(.system(size: 19, weight: .heavy))
+            Text(store.statusLabel)
+                .font(.system(size: 28, weight: .heavy))
                 .foregroundStyle(Color.ink)
-                .padding(.bottom, 8)
+                .padding(.top, 14)
 
-            Text("复制直播间分享链接，粘贴进来就能自动盯着，主播下播时响铃震动叫醒你。")
+            Text(store.lastSnippet.isEmpty ? "尚未读到画面文字" : store.lastSnippet)
                 .font(.system(size: 13))
                 .foregroundStyle(Color.ink2)
-                .multilineTextAlignment(.center)
-                .lineSpacing(4)
-                .frame(maxWidth: 250)
-                .padding(.bottom, 18)
+                .lineLimit(2)
+                .padding(.top, 4)
 
-            HStack(spacing: 6) {
-                chip("抖音")
-                chip("快手")
-                chip("小红书")
-                chip("天猫")
-                chip("视频号暂不支持", struck: true)
-            }
+            Divider().padding(.vertical, 12)
+
+            infoRow("上次检测", value: store.lastScanAt.map { relativeSeconds($0) } ?? "—")
+            infoRow("后台保活", value: AlarmPlayer.shared.isKeepingAlive ? "运行中" : "未运行")
+            infoRow("检测方式", value: "屏幕帧 → 本机 OCR → 规则匹配")
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func infoRow(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(Color.ink2)
             Spacer()
+            Text(value)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.ink)
+                .lineLimit(1)
         }
-        .frame(maxWidth: .infinity)
+        .padding(.vertical, 3)
     }
 
-    private func chip(_ text: String, struck: Bool = false) -> some View {
-        Text(text)
-            .font(.system(size: 11.5, weight: .semibold))
-            .strikethrough(struck)
-            .foregroundStyle(struck ? Color.ink3 : Color(red: 0.29, green: 0.31, blue: 0.345))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(struck ? .clear : .white))
-            .overlay(Capsule().stroke(Color.hairline, lineWidth: struck ? 0 : 1))
-    }
+    // MARK: - 操作卡
 
-    // MARK: - 添加完成后的分流（sheet 完全收起后再触发）
-    private func handleSheetDismissed() {
-        guard let room = pendingStartRoom else { return }
-        pendingStartRoom = nil
-        if store.needsLogin(room.platform) {
-            loginContext = LoginContext(
-                platform: room.platform,
-                hint: "登录后自动进入直播间",
-                afterRoom: room
-            )
-        } else {
-            path.append(room)
-        }
-    }
+    private var actionCard: some View {
+        Card {
+            if store.monitoring {
+                PrimaryButton(title: "停止盯播", systemImage: "stop.fill", tint: .ink) {
+                    store.stopMonitoring()
+                }
+                Text("也可以从控制中心/通知栏停止屏幕录制，停止后本页会显示「已停止」。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.ink3)
+                    .padding(.top, 10)
+            } else {
+                PrimaryButton(title: "开始屏幕识别", systemImage: "record.circle", tint: .ink) {
+                    store.prepareForStart()
+                    BroadcastStarter.start()
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showSystemPicker.toggle()
+                    }
+                } label: {
+                    Text(showSystemPicker ? "收起系统启动按钮" : "打不开？用系统按钮启动")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.ink2)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 10)
 
-    private func handleLoginDismissed() {
-        guard let room = pendingAfterLoginRoom else { return }
-        pendingAfterLoginRoom = nil
-        path.append(room)
-    }
-}
-
-// MARK: - 直播间卡片
-
-struct RoomCardView: View {
-    let room: LiveRoom
-    let onTap: () -> Void
-    let onMore: () -> Void
-
-    private let metaStrong = Color(red: 0.23, green: 0.25, blue: 0.28)
-
-    var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 11) {
-                    PlatformAvatar(platform: room.platform)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(room.hostName)
-                            .font(.system(size: 15.5, weight: .bold))
-                            .foregroundStyle(Color.ink)
-                            .lineLimit(1)
-                        Text("\(room.platform.name) · \(room.title)")
+                if showSystemPicker {
+                    VStack(spacing: 8) {
+                        BroadcastPickerView()
+                        Text("点上面的圆点 → 在弹窗里选「盯播屏幕识别」→ 点「开始直播」")
                             .font(.system(size: 12))
                             .foregroundStyle(Color.ink2)
-                            .lineLimit(1)
+                            .multilineTextAlignment(.center)
                     }
-                    Spacer(minLength: 6)
-                    StatusPill(status: room.status)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 10)
                 }
 
-                Rectangle().fill(Color.hairline).frame(height: 1)
+                Text("首次启动会弹出系统确认，点「开始直播」后切回直播 App 即可。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.ink3)
+                    .padding(.top, 10)
+            }
+        }
+        .padding(.horizontal, 16)
+    }
 
-                HStack(spacing: 7) {
-                    metaText
-                    Spacer(minLength: 4)
-                    Button(action: onMore) {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 14, weight: .heavy))
-                            .foregroundStyle(Color.ink3)
-                            .frame(width: 28, height: 24)
-                            .contentShape(Rectangle())
+    // MARK: - 使用步骤
+
+    private var stepsCard: some View {
+        Card {
+            Text("怎么用")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(Color.ink)
+                .padding(.bottom, 10)
+
+            step(number: "1", title: "打开直播间", detail: "用手机里已登录的 App 进入直播间并开始播放")
+            step(number: "2", title: "开启屏幕盯播", detail: "回到本 App 点「开始屏幕识别」，在系统弹窗确认")
+            step(number: "3", title: "切回直播间", detail: "保持亮屏、停留在同一间，下播时会响铃并振动")
+
+            Text("首次使用建议先去「自检」用一张截图测试识别，再点开播/下播提醒试听。")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.ink3)
+                .padding(.top, 10)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func step(number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.system(size: 12, weight: .heavy))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.ink))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Color.ink)
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.ink2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - 最近信号
+
+    private var logsCard: some View {
+        Card {
+            HStack {
+                Text("最近信号")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.ink)
+                Spacer()
+                if !store.logs.isEmpty {
+                    Button("清空") {
+                        store.clearLogs()
                     }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.ink2)
                     .buttonStyle(.plain)
                 }
             }
-            .padding(14)
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color.card)
-                .shadow(color: .black.opacity(0.03), radius: 2, y: 1)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.hairline, lineWidth: 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .onTapGesture(perform: onTap)
-    }
+            .padding(.bottom, 6)
 
-    private var metaText: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let now = context.date
-            Group {
-                switch room.status {
-                case .ended:
-                    Text("已结束 · 本场 \(durationString((room.liveEndedAt ?? now).timeIntervalSince(room.liveStartedAt ?? room.addedAt)))")
-                case .live:
-                    (Text("开播于 \(clockString(room.liveStartedAt ?? room.addedAt)) · 已盯 ")
-                        + Text(durationString(now.timeIntervalSince(room.liveStartedAt ?? room.addedAt))).fontWeight(.semibold).foregroundColor(metaStrong))
-                default:
-                    (Text("房间号 \(room.roomNumber) · 已盯 ")
-                        + Text(durationString(now.timeIntervalSince(room.addedAt))).fontWeight(.semibold).foregroundColor(metaStrong))
+            if store.logs.isEmpty {
+                Text("还没有记录。开始屏幕识别后，这里会显示直播中 / 复核中 / 已下播等信号。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.ink3)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(store.logs.prefix(12)) { log in
+                    HStack(alignment: .top, spacing: 9) {
+                        Image(systemName: log.kind.symbol)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(color(for: log.kind))
+                            .frame(width: 16, height: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(log.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Color.ink)
+                            if let detail = log.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.ink2)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text(clockString(log.date))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.ink3)
+                    }
+                    .padding(.vertical, 6)
+                    Divider()
                 }
             }
-            .font(.system(size: 11.5))
-            .foregroundStyle(Color.ink2)
-            .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func color(for kind: LogEntry.Kind) -> Color {
+        switch kind {
+        case .info: return .ink3
+        case .live: return .liveRed
+        case .candidate: return .amber
+        case .ended: return .liveRed
+        case .warning: return .ink2
         }
     }
 }

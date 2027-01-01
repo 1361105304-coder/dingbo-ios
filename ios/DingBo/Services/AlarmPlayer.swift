@@ -1,73 +1,116 @@
-import SwiftUI
-import Combine
+import Foundation
 import AVFoundation
 import AudioToolbox
+import UIKit
+import Combine
 
+/// 声音三件事：
+/// 1. 后台保活：循环播放静音 wav（mixWithOthers，不打断直播声音），让 App 切到直播 App 后仍存活，能响应检测事件；
+/// 2. 下播闹钟：循环播放 alarm.wav（playback 分类，静音键下也响）+ 连续振动；
+/// 3. 测试提醒：响 3.5 秒自动停。
 @MainActor
 final class AlarmPlayer: ObservableObject {
     static let shared = AlarmPlayer()
 
-    @Published private(set) var isPlaying = false
+    @Published private(set) var isAlarming = false
+    @Published private(set) var isKeepingAlive = false
 
-    private var player: AVAudioPlayer?
+    private var alarmPlayer: AVAudioPlayer?
+    private var keepAlivePlayer: AVAudioPlayer?
     private var vibrateTimer: Timer?
     private var fallbackTimer: Timer?
+    private var testStopTask: Task<Void, Never>?
 
     private init() {}
 
-    /// 开始响铃 + 震动
-    /// - 铃声：AVAudioSession 使用 .playback 分类，静音键打开时依然会响
-    /// - 震动：每 1.1 秒触发一次系统震动
-    /// - 声音文件：把 alarm.mp3 放进 App Bundle（原型阶段没有文件时用系统音兜底）
-    func start(ringEnabled: Bool, vibrateEnabled: Bool) {
-        stop()
-        guard ringEnabled || vibrateEnabled else { return }
+    // MARK: - 后台保活
 
-        if ringEnabled {
+    func startKeepAlive() {
+        guard !isKeepingAlive, !isAlarming else { return }
+        guard let url = Bundle.main.url(forResource: "silence", withExtension: "wav") else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.numberOfLoops = -1
+            player.volume = 1.0
+            player.play()
+            keepAlivePlayer = player
+            isKeepingAlive = true
+        } catch {
+            isKeepingAlive = false
+        }
+    }
+
+    func stopKeepAlive() {
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+        isKeepingAlive = false
+    }
+
+    // MARK: - 闹钟
+
+    func startAlarm(ring: Bool, vibrate: Bool) {
+        stopKeepAlive()
+        stopAlarm(reactivate: false)
+        guard ring || vibrate else { return }
+        isAlarming = true
+
+        if ring {
             do {
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playback, mode: .default, options: [.duckOthers])
                 try session.setActive(true)
 
-                if let url = Bundle.main.url(forResource: "alarm", withExtension: "mp3")
-                    ?? Bundle.main.url(forResource: "alarm", withExtension: "m4a")
-                    ?? Bundle.main.url(forResource: "alarm", withExtension: "caf") {
-                    let p = try AVAudioPlayer(contentsOf: url)
-                    p.numberOfLoops = -1
-                    p.volume = 1.0
-                    p.play()
-                    player = p
+                if let url = Bundle.main.url(forResource: "alarm", withExtension: "wav") {
+                    let player = try AVAudioPlayer(contentsOf: url)
+                    player.numberOfLoops = -1
+                    player.volume = 1.0
+                    player.play()
+                    alarmPlayer = player
                 } else {
-                    // 没有铃声文件：用系统提示音循环兜底（音量由系统控制）
                     AudioServicesPlaySystemSound(1005)
-                    fallbackTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: true) { _ in
+                    fallbackTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { _ in
                         AudioServicesPlaySystemSound(1005)
                     }
                 }
             } catch {
-                // 音频会话配置失败时至少保证有声音
                 AudioServicesPlaySystemSound(1005)
             }
         }
 
-        if vibrateEnabled {
+        if vibrate {
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
             vibrateTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: true) { _ in
                 AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
             }
         }
-
-        isPlaying = true
     }
 
-    func stop() {
-        player?.stop()
-        player = nil
+    func stopAlarm(reactivate: Bool = true) {
+        alarmPlayer?.stop()
+        alarmPlayer = nil
         fallbackTimer?.invalidate()
         fallbackTimer = nil
         vibrateTimer?.invalidate()
         vibrateTimer = nil
-        isPlaying = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        testStopTask?.cancel()
+        testStopTask = nil
+        isAlarming = false
+        if reactivate {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+    }
+
+    /// 只测试铃声和振动（约 3.5 秒后自动停）
+    func testAlarm(ring: Bool, vibrate: Bool) {
+        startAlarm(ring: ring, vibrate: vibrate)
+        testStopTask?.cancel()
+        testStopTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.stopAlarm()
+        }
     }
 }

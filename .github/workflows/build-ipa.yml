@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - "ios/DingBo/**"
+      - "ios/DingBoBroadcast/**"
+      - "ios/Shared/**"
       - "ios/project.yml"
       - ".github/workflows/build-ipa.yml"
 
