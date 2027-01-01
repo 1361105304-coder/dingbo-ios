@@ -155,7 +155,7 @@ struct SelfTestView: View {
                 OcrEngine.recognize(cgImage: cg)
             }.value
             lines = recognized
-            apply(verdictFor: recognized)
+            apply(verdictFor(recognized))
         } catch {
             errorText = "无法读取这张图"
         }
