@@ -1,5 +1,6 @@
 import ReplayKit
 import CoreMedia
+import CoreVideo
 import CoreImage
 import UIKit
 import Foundation
@@ -104,7 +105,7 @@ final class BroadcastSampleHandler: RPBroadcastSampleHandler {
                 case .liveStarted:
                     Bus.post(t: "live", s: status, x: snippet)
                 case .endCandidate(let count):
-                    Bus.post(t: "cand", s: status, n: count, x: snippet)
+                    Bus.post(t: "cand", s: status, x: snippet, n: count)
                 case .endConfirmed:
                     Bus.post(t: "end", s: status, x: snippet)
                 }
